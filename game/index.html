@@ -1,0 +1,1432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora Courier: Night Mail Run</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#050914;overflow:hidden}
+  #game{display:block;width:100vw;height:100vh;cursor:crosshair}
+  #fallback{color:#cfe8ff;font-family:Georgia,serif;padding:40px;display:none}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="fallback">Aurora Courier needs a browser with canvas support.</div>
+<script>
+'use strict';
+/* ================================================================
+   Aurora Courier: Night Mail Run
+   A chase-view pseudo-3D night-mail flight game. One file, canvas 2D,
+   no libraries, no network. Pilot a little ski-plane under the aurora:
+   thread the light gates in order, drop parcels onto village targets,
+   mind throttle / fuel / hull / stall / crosswind across three routes:
+   a lantern fjord, a blizzard pass, and a dawn run over the peaks.
+   Deterministic screenshot staging: ?shot=title|play|gate|end&seed=7
+   ================================================================ */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+if (!ctx) document.getElementById('fallback').style.display = 'block';
+
+let W = 1280, H = 800;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize); resize();
+
+/* ---------- deterministic RNG ---------- */
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');
+const SEED = (parseInt(params.get('seed') || '7', 10) || 7) >>> 0;
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+function hash(n) { const s = Math.sin(n * 127.1 + SEED * 311.7) * 43758.5453; return s - Math.floor(s); }
+
+/* ---------- level definitions ---------- */
+const LEVELS = [
+  { name: 'Route 1 — Fjord of Lanterns', sub: 'Calm night air over the frozen fjord. Learn the gates, drop two parcels.',
+    gates: 8, drops: 2, wind: 0, snow: 0.35, fog: 0, par: 95, spacing: 430,
+    sky: ['#030612', '#0a1a3a', '#173a63', '#2b5a7d'], aurora: 1.0, dawn: 0,
+    snowA: '#a9bcd4', snowB: '#9cb0c8', water: '#16324e', waterHi: '#2c5a7e', mtnFar: '#16283f', mtnNear: '#0e1c2e' },
+  { name: 'Route 2 — Blizzard Pass', sub: 'A snowstorm funnels through the pass. Crosswind gusts will shove you sideways — crab into them.',
+    gates: 10, drops: 3, wind: 26, snow: 1.0, fog: 0.55, par: 115, spacing: 430,
+    sky: ['#0a1220', '#16263e', '#27435f', '#3d5f7c'], aurora: 0.35, dawn: 0,
+    snowA: '#b4c4d8', snowB: '#a4b6cc', water: '#1a344e', waterHi: '#33597a', mtnFar: '#1b2f47', mtnNear: '#122336' },
+  { name: 'Route 3 — Dawn over the Peaks', sub: 'First light on the high peaks, aurora fading. The longest run, the richest bonuses.',
+    gates: 12, drops: 3, wind: 14, snow: 0.22, fog: 0.08, par: 135, spacing: 420,
+    sky: ['#101736', '#2b2a5e', '#6b4470', '#d98a5f'], aurora: 0.45, dawn: 1,
+    snowA: '#beb8ce', snowB: '#aca4c2', water: '#2a3558', waterHi: '#5a5f8e', mtnFar: '#2c2c52', mtnNear: '#1d1f3d' },
+];
+
+/* ---------- game state ---------- */
+const G = {
+  state: 'title',           // title | intro | play | paused | levelEnd | end | crashed
+  time: 0, levelIdx: 0, score: 0, scoreAtLevelStart: 0, levelScore: 0,
+  best: 0, muted: false, shake: 0, flash: 0, help: false,
+  combo: 1, comboTimer: 0, perfects: 0, gatesHit: 0, gatesMissed: 0,
+  dropsHit: 0, timer: 0, stars: [], campaignStars: 0, message: '', messageT: 0,
+  windNow: 0, stall: false, finishedAll: false,
+};
+try { G.best = parseInt(localStorage.getItem('auroraCourierBest') || '0', 10) || 0; } catch (e) { G.best = 0; }
+const plane = { x: 0, y: 110, z: 0, roll: 0, pitch: 0, speed: 105, throttle: 0.62,
+                fuel: 100, hull: 100, boost: 100, vy: 0, heading: 352, packages: 3, dropCd: 0 };
+let level = null;           // generated course
+let popups = [], parcels = [], puffs = [], snowflakes = [];
+const keys = {};
+let mouseSteer = null;
+
+function fjordCenter(z) { return Math.sin(z * 0.0016 + G.levelIdx * 1.7) * 58; }
+function groundH(x, z) {
+  const ax = Math.abs(x - fjordCenter(z));
+  if (ax < 150) return 0;
+  return Math.min(150, (ax - 150) * 0.85 + hash(Math.floor(z / 300) + Math.floor(ax / 60)) * 22);
+}
+
+function genLevel(idx) {
+  const def = LEVELS[idx];
+  const rng = mulberry32(SEED * 1000 + idx * 7919 + 13);
+  const gates = [], targets = [], cans = [], objects = [];
+  let gx = 0, gy = 110;
+  for (let i = 0; i < def.gates; i++) {
+    gx = clamp(gx + (rng() - 0.5) * 190, -125, 125);
+    gy = clamp(gy + (rng() - 0.5) * 95, 52, 168);
+    gates.push({ x: gx, y: gy, z: 620 + i * def.spacing, r: 34, state: 'wait' });
+  }
+  const finishZ = 620 + def.gates * def.spacing + 380;
+  for (let i = 0; i < def.drops; i++) {
+    const gz = 620 + (i + 0.55) * (def.gates * def.spacing) / def.drops;
+    targets.push({ x: clamp(fjordCenter(gz) + (rng() - 0.5) * 170, -135, 135), z: gz, r: 58, done: false, name: ['Skjoldvik', 'Nordlysby', 'Havnestad', 'Fjellheim'][i % 4] });
+  }
+  for (let i = 0; i < 4; i++) {
+    cans.push({ x: clamp((rng() - 0.5) * 210, -120, 120), y: 55 + rng() * 110,
+                z: 900 + i * (finishZ - 1400) / 4 + rng() * 300, taken: false });
+  }
+  for (let z = 120; z < finishZ + 900; z += 26 + rng() * 42) {
+    const side = rng() < 0.5 ? -1 : 1;
+    const x = fjordCenter(z) + side * (72 + rng() * 190);
+    const roll = rng();
+    const type = roll < 0.52 ? 'pine' : roll < 0.78 ? 'house' : roll < 0.9 ? 'lamp' : 'rock';
+    objects.push({ x, z, type, s: 0.75 + rng() * 0.8, seed: rng() * 100 });
+    if (rng() < 0.4) objects.push({ x: fjordCenter(z) - side * (80 + rng() * 150), z: z + rng() * 30,
+                                    type: rng() < 0.7 ? 'pine' : 'house', s: 0.7 + rng() * 0.7, seed: rng() * 100 });
+  }
+  // village clusters around each drop target
+  for (const t of targets) for (let i = 0; i < 9; i++) {
+    objects.push({ x: t.x + (rng() - 0.5) * 150, z: t.z + (rng() - 0.5) * 170,
+                   type: rng() < 0.8 ? 'house' : 'lamp', s: 0.85 + rng() * 0.5, seed: rng() * 100 });
+  }
+  objects.sort((a, b) => a.z - b.z);
+  return { def, gates, targets, cans, objects, finishZ, nextGate: 0 };
+}
+
+function startLevel(idx, keepScore) {
+  G.levelIdx = idx;
+  level = genLevel(idx);
+  if (!keepScore) { G.score = 0; G.stars = []; G.campaignStars = 0; }
+  G.scoreAtLevelStart = G.score; G.levelScore = 0;
+  G.combo = 1; G.comboTimer = 0; G.perfects = 0; G.gatesHit = 0; G.gatesMissed = 0;
+  G.dropsHit = 0; G.timer = 0; G.shake = 0; G.flash = 0; G.finishedAll = false;
+  Object.assign(plane, { x: fjordCenter(0), y: 112, z: 0, roll: 0, pitch: 0, speed: 108,
+    throttle: 0.62, fuel: 100, hull: 100, boost: 100, vy: 0, heading: 352,
+    packages: level.def.drops + 2, dropCd: 0 });
+  popups = []; parcels = []; puffs = [];
+  G.state = 'intro';
+}
+function addScore(n, label, wx, wy, wz, color) {
+  G.score += n; G.levelScore += n;
+  popups.push({ text: (label ? label + ' ' : '') + '+' + n, x: wx, y: wy, z: wz, t: 0, color: color || '#ffe9a8' });
+}
+function say(msg) { G.message = msg; G.messageT = 3.2; }
+
+/* ---------- audio: all synthesised ---------- */
+const AudioSys = {
+  ctx: null, master: null, engineOsc: null, engineGain: null, engineFilter: null,
+  init() {
+    if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      this.ctx = new AC();
+      this.master = this.ctx.createGain(); this.master.gain.value = G.muted ? 0 : 0.55;
+      this.master.connect(this.ctx.destination);
+      // engine: sawtooth + sub sine through a lowpass, gain follows throttle
+      this.engineOsc = this.ctx.createOscillator(); this.engineOsc.type = 'sawtooth';
+      const sub = this.ctx.createOscillator(); sub.type = 'sine';
+      this.engineFilter = this.ctx.createBiquadFilter(); this.engineFilter.type = 'lowpass'; this.engineFilter.frequency.value = 420;
+      this.engineGain = this.ctx.createGain(); this.engineGain.gain.value = 0;
+      const subGain = this.ctx.createGain(); subGain.gain.value = 0.6;
+      this.engineOsc.connect(this.engineFilter); sub.connect(subGain); subGain.connect(this.engineFilter);
+      this.engineFilter.connect(this.engineGain); this.engineGain.connect(this.master);
+      this.engineOsc.start(); sub.start(); this.subOsc = sub;
+    } catch (e) { this.ctx = null; }
+  },
+  engine(throttle, speed, on) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    const f = 52 + throttle * 78 + speed * 0.22;
+    this.engineOsc.frequency.setTargetAtTime(f, t, 0.08);
+    if (this.subOsc) this.subOsc.frequency.setTargetAtTime(f * 0.5, t, 0.08);
+    this.engineFilter.frequency.setTargetAtTime(300 + throttle * 900, t, 0.1);
+    this.engineGain.gain.setTargetAtTime(on ? 0.028 + throttle * 0.05 : 0, t, 0.12);
+  },
+  tone(freq, dur, type, vol, when, slideTo) {
+    if (!this.ctx || G.muted) return;
+    const t0 = this.ctx.currentTime + (when || 0);
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    g.gain.setValueAtTime(vol || 0.16, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g); g.connect(this.master); o.start(t0); o.stop(t0 + dur + 0.02);
+  },
+  noise(dur, vol, freq) {
+    if (!this.ctx || G.muted) return;
+    const t0 = this.ctx.currentTime, len = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq || 300;
+    const g = this.ctx.createGain(); g.gain.value = vol || 0.3;
+    src.connect(f); f.connect(g); g.connect(this.master); src.start(t0);
+  },
+  chime(perfect, combo) {
+    const base = 660 * Math.pow(1.059, Math.min(combo, 8));
+    this.tone(base, 0.35, 'sine', 0.18); this.tone(base * 1.5, 0.45, 'sine', 0.14, 0.07);
+    if (perfect) { this.tone(base * 2, 0.6, 'triangle', 0.16, 0.14); this.tone(base * 3, 0.5, 'sine', 0.08, 0.2); }
+  },
+  thud() { this.noise(0.28, 0.4, 220); this.tone(64, 0.3, 'sine', 0.3, 0, 38); },
+  dropWhistle() { this.tone(1400, 0.7, 'sine', 0.05, 0, 620); },
+  parcelHit() { this.tone(523, 0.2, 'triangle', 0.16); this.tone(784, 0.35, 'triangle', 0.16, 0.1); },
+  stallBeep() { this.tone(980, 0.12, 'square', 0.05); },
+  click() { this.tone(840, 0.06, 'triangle', 0.1); },
+  fanfare() {
+    [523, 659, 784, 1047, 784, 1047].forEach((f, i) => this.tone(f, 0.42, 'triangle', 0.17, i * 0.16));
+    this.tone(1319, 0.9, 'sine', 0.12, 1.0);
+  },
+};
+
+/* ---------- input ---------- */
+window.addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
+  if (e.repeat) { keys[k] = true; return; }
+  keys[k] = true;
+  AudioSys.init();
+  if (k === 'm') { G.muted = !G.muted; if (AudioSys.master) AudioSys.master.gain.value = G.muted ? 0 : 0.55; say(G.muted ? 'Sound off' : 'Sound on'); }
+  if (k === 'h') G.help = !G.help;
+  if (k === 'p' || k === 'escape') {
+    if (G.state === 'play') G.state = 'paused';
+    else if (G.state === 'paused') G.state = 'play';
+  }
+  if (k === 'r' && (G.state === 'play' || G.state === 'paused' || G.state === 'crashed' || G.state === 'levelEnd')) {
+    G.score = G.scoreAtLevelStart; startLevel(G.levelIdx, true); G.state = 'play';
+  }
+  if ((k === 'x' || k === 'b') && G.state === 'play') dropParcel();
+  if (k === 'enter' || k === ' ') advance();
+});
+window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('pointerdown', (e) => {
+  AudioSys.init();
+  if (G.state !== 'play') { advance(); return; }
+  mouseSteer = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener('pointermove', (e) => { if (mouseSteer) { mouseSteer.x = e.clientX; mouseSteer.y = e.clientY; } });
+window.addEventListener('pointerup', () => { mouseSteer = null; });
+
+function advance() {
+  if (SHOT) return;
+  AudioSys.click();
+  if (G.state === 'title') startLevel(0, false);
+  else if (G.state === 'intro') G.state = 'play';
+  else if (G.state === 'levelEnd') {
+    if (G.levelIdx < LEVELS.length - 1) startLevel(G.levelIdx + 1, true);
+    else { G.state = 'end'; }
+  } else if (G.state === 'crashed') { G.score = G.scoreAtLevelStart; startLevel(G.levelIdx, true); G.state = 'play'; }
+  else if (G.state === 'end') { G.state = 'title'; }
+}
+
+/* ---------- flight model & rules ---------- */
+function dropParcel() {
+  if (plane.packages <= 0) { say('No parcels left!'); AudioSys.tone(220, 0.15, 'square', 0.06); return; }
+  if (plane.dropCd > 0) return;
+  plane.packages--; plane.dropCd = 0.8;
+  parcels.push({ x: plane.x, y: plane.y - 4, z: plane.z + 6,
+                 vx: plane.roll * 26 + G.windNow * 0.7, vy: -4, vz: plane.speed * 0.92, spin: 0, landed: 0 });
+  AudioSys.dropWhistle();
+  say('Parcel away! (' + plane.packages + ' left)');
+}
+
+let stallBeepT = 0, scrapeCd = 0;
+function update(dt) {
+  G.time += dt;
+  if (G.messageT > 0) G.messageT -= dt;
+  for (const p of popups) p.t += dt;
+  popups = popups.filter(p => p.t < 1.9);
+  updateSnow(dt);
+  if (G.state === 'title' || G.state === 'intro' || G.state === 'end' || G.state === 'levelEnd') {
+    // gentle autopilot drift behind menus
+    plane.z += 55 * dt; plane.roll = Math.sin(G.time * 0.35) * 0.28;
+    plane.y = 112 + Math.sin(G.time * 0.5) * 9; plane.pitch = Math.cos(G.time * 0.5) * 0.12;
+    plane.x = fjordCenter(plane.z) + Math.sin(G.time * 0.22) * 34;
+    plane.speed = 104; plane.throttle = 0.6;
+    if (level && plane.z > level.finishZ - 600) plane.z = 200;
+    AudioSys.engine(0.5, 100, G.state === 'title');
+    return;
+  }
+  if (G.state !== 'play') { AudioSys.engine(0, 0, false); return; }
+
+  const def = level.def;
+  G.timer += dt;
+  scrapeCd = Math.max(0, scrapeCd - dt);
+  plane.dropCd = Math.max(0, plane.dropCd - dt);
+  if (G.comboTimer > 0) { G.comboTimer -= dt; if (G.comboTimer <= 0) G.combo = 1; }
+
+  /* steering */
+  let rollIn = 0, pitchIn = 0;
+  if (keys['arrowleft'] || keys['a']) rollIn -= 1;
+  if (keys['arrowright'] || keys['d']) rollIn += 1;
+  if (keys['arrowup'] || keys['w']) pitchIn += 1;
+  if (keys['arrowdown'] || keys['s']) pitchIn -= 1;
+  if (mouseSteer) {
+    rollIn = clamp((mouseSteer.x - W / 2) / (W * 0.28), -1, 1);
+    pitchIn = clamp((H * 0.52 - mouseSteer.y) / (H * 0.3), -1, 1);
+  }
+  plane.roll = lerp(plane.roll, rollIn, 1 - Math.pow(0.0018, dt));
+  plane.pitch = lerp(plane.pitch, pitchIn, 1 - Math.pow(0.004, dt));
+
+  /* throttle & boost */
+  if (keys['shift'] || keys['+'] || keys['='] || keys['pageup']) plane.throttle = clamp(plane.throttle + dt * 0.55, 0, 1);
+  if (keys['control'] || keys['-'] || keys['_'] || keys['pagedown']) plane.throttle = clamp(plane.throttle - dt * 0.55, 0, 1);
+  const wantBoost = keys[' '] && plane.boost > 1 && plane.fuel > 0;
+  plane.boosting = !!wantBoost;
+  if (wantBoost) plane.boost = clamp(plane.boost - dt * 30, 0, 100);
+  else plane.boost = clamp(plane.boost + dt * 8, 0, 100);
+
+  /* fuel */
+  const burn = (0.32 + plane.throttle * 0.85 + (wantBoost ? 0.9 : 0)) * dt;
+  plane.fuel = clamp(plane.fuel - burn, 0, 100);
+  const power = plane.fuel > 0 ? plane.throttle : 0;
+
+  /* airspeed: engine vs climb/dive */
+  const targetSpeed = 42 + power * 128 + (wantBoost ? 46 : 0) - plane.pitch * 30;
+  plane.speed = lerp(plane.speed, targetSpeed, 1 - Math.pow(0.12, dt));
+  plane.speed = clamp(plane.speed, 28, 225);
+
+  /* stall */
+  G.stall = plane.speed < 64 && plane.y > groundH(plane.x, plane.z) + 14;
+  if (G.stall) {
+    plane.pitch = lerp(plane.pitch, -0.75, dt * 2.2);
+    stallBeepT -= dt;
+    if (stallBeepT <= 0) { AudioSys.stallBeep(); stallBeepT = 0.55; }
+  }
+
+  /* crosswind with gusts */
+  G.windNow = def.wind * (0.65 + 0.55 * Math.sin(G.time * 0.45 + G.levelIdx * 2) + 0.3 * Math.sin(G.time * 1.7));
+  if (def.wind > 0 && Math.random() < dt * 0.05) say('Crosswind gust ' + Math.round(Math.abs(G.windNow)) + ' kt — crab into it!');
+
+  /* integrate */
+  const prevZ = plane.z;
+  const fwd = plane.speed * 1.55;                    // world units / s
+  plane.z += fwd * dt;
+  plane.x += (plane.roll * plane.speed * 0.62 + G.windNow * 0.85) * dt;
+  plane.x = clamp(plane.x, -245, 245);
+  plane.vy = plane.pitch * (16 + plane.speed * 0.16) - (G.stall ? 26 : 0) - (plane.fuel <= 0 ? 5 : 0);
+  plane.y += plane.vy * dt;
+  plane.y = clamp(plane.y, 4, 235);
+  plane.heading = ((348 + G.levelIdx * 14 + plane.roll * 26 + G.windNow * 0.35) % 360 + 360) % 360;
+
+  /* exhaust puffs */
+  if (Math.random() < dt * (14 + plane.throttle * 26)) {
+    puffs.push({ x: plane.x - plane.roll * 6, y: plane.y - 3, z: plane.z - 4, t: 0, boost: plane.boosting });
+  }
+  for (const p of puffs) p.t += dt;
+  puffs = puffs.filter(p => p.t < 1.1);
+
+  /* terrain / mountain collision */
+  const gh = groundH(plane.x, plane.z);
+  if (plane.y < gh + 9) {
+    const hard = plane.vy < -34 || plane.speed > 175;
+    plane.y = gh + 10;
+    if (scrapeCd <= 0) {
+      const dmg = hard ? 26 : 11;
+      plane.hull = clamp(plane.hull - dmg, 0, 100);
+      G.shake = 1; G.flash = 0.55; scrapeCd = 0.9; G.combo = 1; G.comboTimer = 0;
+      AudioSys.thud();
+      say(gh > 20 ? 'You clipped the mountainside! Hull -' + dmg : 'You scraped the snow! Hull -' + dmg);
+      if (plane.hull <= 0) return crash('The hull gave out against the terrain.');
+    }
+    plane.speed = Math.max(58, plane.speed * 0.86);
+    plane.pitch = Math.max(plane.pitch, 0.25);
+  }
+
+  /* gates */
+  const gate = level.gates[level.nextGate];
+  if (gate && prevZ < gate.z && plane.z >= gate.z) {
+    const d = Math.hypot(plane.x - gate.x, plane.y - gate.y);
+    if (d <= gate.r) {
+      const perfect = d <= gate.r * 0.34;
+      G.combo = G.comboTimer > 0 ? Math.min(8, G.combo + 1) : 1;
+      G.comboTimer = 15;
+      const pts = (perfect ? 320 : 180) * G.combo;
+      gate.state = perfect ? 'perfect' : 'hit';
+      G.gatesHit++; if (perfect) G.perfects++;
+      addScore(pts, perfect ? 'PERFECT ×' + G.combo : 'GATE ×' + G.combo, gate.x, gate.y + gate.r, gate.z, perfect ? '#8ff7ff' : '#ffe9a8');
+      AudioSys.chime(perfect, G.combo);
+      if (perfect) say('PERFECT — dead centre of the light gate, courier!');
+    } else if (d <= gate.r + 11) {
+      gate.state = 'missed'; G.gatesMissed++;
+      plane.hull = clamp(plane.hull - 9, 0, 100);
+      G.shake = 0.8; G.flash = 0.4; G.combo = 1; G.comboTimer = 0;
+      AudioSys.thud(); say('You clipped the gate frame! Hull -9');
+      if (plane.hull <= 0) return crash('The gate frame tore the wing apart.');
+    } else {
+      gate.state = 'missed'; G.gatesMissed++;
+      G.combo = 1; G.comboTimer = 0;
+      say('Gate missed — follow the arrow to the next one.');
+      AudioSys.tone(300, 0.25, 'triangle', 0.1, 0, 210);
+    }
+    level.nextGate++;
+  }
+
+  /* fuel cans */
+  for (const can of level.cans) {
+    if (!can.taken && Math.abs(plane.z - can.z) < 16 && Math.hypot(plane.x - can.x, plane.y - can.y) < 30) {
+      can.taken = true; plane.fuel = clamp(plane.fuel + 34, 0, 100); plane.boost = clamp(plane.boost + 40, 0, 100);
+      addScore(60, 'FUEL', can.x, can.y + 14, can.z, '#9dffb0');
+      AudioSys.tone(587, 0.18, 'triangle', 0.14); AudioSys.tone(880, 0.3, 'triangle', 0.14, 0.09);
+      say('Fuel can aboard: +34 fuel, +40 boost.');
+    }
+  }
+
+  /* parcels */
+  for (const p of parcels) {
+    if (p.landed > 0) { p.landed += dt; continue; }
+    p.vy -= 62 * dt; p.spin += dt * 7;
+    p.x += (p.vx + G.windNow * 0.45) * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    p.vz = lerp(p.vz, 30, dt * 0.7); p.vx = lerp(p.vx, 0, dt * 0.5);
+    if (p.y <= groundH(p.x, p.z) + 2) {
+      p.y = groundH(p.x, p.z) + 2; p.landed = 0.001;
+      let best = null, bestD = 1e9;
+      for (const t of level.targets) {
+        if (t.done) continue;
+        const d = Math.hypot(p.x - t.x, p.z - t.z);
+        if (d < bestD) { bestD = d; best = t; }
+      }
+      if (best && bestD <= best.r) {
+        best.done = true; G.dropsHit++;
+        const pts = bestD <= 18 ? 650 : bestD <= 38 ? 450 : 260;
+        addScore(pts, bestD <= 18 ? 'BULLSEYE ' + best.name : 'DELIVERED ' + best.name, p.x, 26, p.z, '#ffb3e2');
+        AudioSys.parcelHit();
+        say('Parcel delivered to ' + best.name + (bestD <= 18 ? ' — bullseye!' : '.'));
+      } else {
+        say('Parcel lost in the snow' + (best ? ' — ' + Math.round(bestD) + ' m from ' + best.name + '.' : '.'));
+        AudioSys.noise(0.2, 0.12, 500);
+      }
+    }
+  }
+  parcels = parcels.filter(p => p.landed === 0 || p.landed < 6);
+
+  if (plane.fuel <= 0 && Math.random() < dt * 0.4) say('Tank dry — glide! Dive to keep speed, grab a green fuel can.');
+
+  /* finish */
+  if (plane.z >= level.finishZ) finishLevel();
+  AudioSys.engine(power, plane.speed, true);
+  G.shake = Math.max(0, G.shake - dt * 2.4);
+  G.flash = Math.max(0, G.flash - dt * 1.6);
+}
+
+function finishLevel() {
+  const def = level.def;
+  const timeBonus = Math.max(0, Math.round((def.par - G.timer) * 12));
+  const hullBonus = Math.round(plane.hull * 4);
+  const dropBonus = G.dropsHit === def.drops ? 500 : 0;
+  const gateBonus = G.gatesHit === def.gates ? 600 : 0;
+  G.breakdown = { timeBonus, hullBonus, dropBonus, gateBonus };
+  G.score += timeBonus + hullBonus + dropBonus + gateBonus;
+  G.levelScore += timeBonus + hullBonus + dropBonus + gateBonus;
+  let stars = 1;
+  if (G.dropsHit === def.drops && plane.hull > 45) stars++;
+  if (G.perfects >= Math.ceil(def.gates / 3) || G.timer <= def.par) stars++;
+  G.stars[G.levelIdx] = stars;
+  G.campaignStars = G.stars.reduce((a, b) => a + (b || 0), 0);
+  if (G.levelIdx === LEVELS.length - 1) {
+    G.finishedAll = true;
+    if (G.score > G.best) {
+      G.best = G.score;
+      try { localStorage.setItem('auroraCourierBest', String(G.best)); } catch (e) {}
+    }
+  }
+  G.state = 'levelEnd';
+  AudioSys.fanfare(); AudioSys.engine(0, 0, false);
+}
+function crash(reason) {
+  G.crashReason = reason; G.state = 'crashed';
+  G.shake = 1.4; AudioSys.thud(); AudioSys.noise(0.7, 0.4, 160); AudioSys.engine(0, 0, false);
+}
+
+/* snow particles (screen space) */
+function updateSnow(dt) {
+  const density = level ? level.def.snow : 0.35;
+  const want = Math.round(density * 260);
+  while (snowflakes.length < want) snowflakes.push({ x: Math.random() * W, y: Math.random() * H, s: 0.6 + Math.random() * 2.2, v: 24 + Math.random() * 70, ph: Math.random() * TAU });
+  if (snowflakes.length > want) snowflakes.length = want;
+  const windPx = (G.windNow || 0) * 2.4 + (plane.roll || 0) * -60;
+  for (const f of snowflakes) {
+    f.y += f.v * dt * (G.state === 'play' ? 1 + plane.speed / 160 : 1);
+    f.x += (windPx + Math.sin(G.time * 2 + f.ph) * 14) * dt;
+    if (f.y > H + 4) { f.y = -4; f.x = Math.random() * W; }
+    if (f.x > W + 4) f.x = -4; if (f.x < -4) f.x = W + 4;
+  }
+}
+
+/* ---------- projection ---------- */
+function horizonY() { return H * 0.44 + plane.pitch * H * 0.05; }
+function focal() { return H * 1.02 * (plane.boosting ? 1.07 : 1); }
+function project(x, y, z) {
+  const dz = z - plane.z;
+  if (dz < 4) return null;
+  const s = focal() / dz;
+  return { x: W / 2 + (x - plane.x) * s, y: horizonY() - (y - plane.y) * s, s, dz };
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function text(str, x, y, size, color, align, weight, font) {
+  ctx.font = (weight || '600') + ' ' + size + 'px ' + (font || '"Segoe UI", system-ui, sans-serif');
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+
+/* ---------- sky, aurora, terrain, objects ---------- */
+function drawSky() {
+  const def = level.def;
+  const g = ctx.createLinearGradient(0, 0, 0, horizonY() + H * 0.12);
+  g.addColorStop(0, def.sky[0]); g.addColorStop(0.45, def.sky[1]);
+  g.addColorStop(0.78, def.sky[2]); g.addColorStop(1, def.sky[3]);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stars (fade at dawn)
+  const starAlpha = 1 - def.dawn * 0.75;
+  for (let i = 0; i < 190; i++) {
+    const sx = ((hash(i * 3.1) * 1.4 - 0.2) * W - plane.x * 0.35 - plane.z * 0.004 * (i % 5)) % (W + 40);
+    const sy = hash(i * 7.7) * horizonY() * 0.92;
+    const tw = 0.45 + 0.55 * Math.abs(Math.sin(G.time * (0.6 + hash(i) * 1.6) + i));
+    ctx.globalAlpha = starAlpha * tw * (sy > horizonY() * 0.8 ? 0.35 : 1);
+    ctx.fillStyle = i % 9 === 0 ? '#ffe9c4' : '#dceeff';
+    const r = hash(i * 13.3) < 0.12 ? 1.9 : 1.1;
+    ctx.beginPath(); ctx.arc((sx + W + 40) % (W + 40) - 20, sy, r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // moon / rising sun
+  const mx = W * 0.82 - plane.x * 0.25, my = H * (def.dawn ? 0.34 : 0.15);
+  const glow = ctx.createRadialGradient(mx, my, 4, mx, my, def.dawn ? 190 : 110);
+  glow.addColorStop(0, def.dawn ? 'rgba(255,190,120,0.85)' : 'rgba(220,235,255,0.55)');
+  glow.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = glow; ctx.fillRect(mx - 200, my - 200, 400, 400);
+  ctx.fillStyle = def.dawn ? '#ffd9a0' : '#eef4ff';
+  ctx.beginPath(); ctx.arc(mx, my, def.dawn ? 30 : 24, 0, TAU); ctx.fill();
+  if (!def.dawn) {
+    ctx.fillStyle = 'rgba(180,200,225,0.5)';
+    [[-8, -4, 5], [7, 6, 4], [2, -11, 3]].forEach(c => { ctx.beginPath(); ctx.arc(mx + c[0], my + c[1], c[2], 0, TAU); ctx.fill(); });
+  }
+  drawAurora(def);
+}
+function drawAurora(def) {
+  if (def.aurora <= 0.03) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const bands = [
+    { y: 0.10, amp: 34, col: '64,255,170', a: 0.30, sp: 0.16, ph: 0 },
+    { y: 0.16, amp: 46, col: '80,220,255', a: 0.22, sp: 0.11, ph: 2.1 },
+    { y: 0.05, amp: 26, col: '190,120,255', a: 0.16, sp: 0.2, ph: 4.4 },
+  ];
+  for (const b of bands) {
+    for (let layer = 0; layer < 3; layer++) {
+      ctx.beginPath();
+      const baseY = H * b.y + layer * 15;
+      for (let x = -40; x <= W + 40; x += 26) {
+        const y = baseY + Math.sin(x * 0.0042 + G.time * b.sp + b.ph) * b.amp
+                + Math.sin(x * 0.011 - G.time * b.sp * 1.7 + b.ph) * b.amp * 0.35;
+        if (x === -40) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      for (let x = W + 40; x >= -40; x -= 26) {
+        const y = baseY + Math.sin(x * 0.0042 + G.time * b.sp + b.ph) * b.amp
+                + Math.sin(x * 0.011 - G.time * b.sp * 1.7 + b.ph) * b.amp * 0.35;
+        ctx.lineTo(x, y + 58 + layer * 34 + Math.sin(x * 0.02 + G.time * 0.7 + b.ph) * 13);
+      }
+      ctx.closePath();
+      const gr = ctx.createLinearGradient(0, baseY - 30, 0, baseY + 150);
+      gr.addColorStop(0, 'rgba(' + b.col + ',' + (b.a * def.aurora * (1 - layer * 0.3)) + ')');
+      gr.addColorStop(1, 'rgba(' + b.col + ',0)');
+      ctx.fillStyle = gr; ctx.fill();
+    }
+    // vertical rays
+    ctx.globalAlpha = 0.045 * def.aurora;
+    ctx.fillStyle = 'rgb(' + b.col + ')';
+    for (let x = 0; x < W; x += 23) {
+      const sway = Math.sin(x * 0.0042 + G.time * b.sp + b.ph) * b.amp;
+      const len = 70 + 60 * (0.5 + 0.5 * Math.sin(x * 0.05 + G.time * 0.9 + b.ph));
+      ctx.fillRect(x, H * b.y + sway, 3, len);
+    }
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+function drawMountains() {
+  const def = level.def, hy = horizonY();
+  const layers = [
+    { col: def.mtnFar, hBase: 0.20, par: 0.05, seed: 3 },
+    { col: def.mtnNear, hBase: 0.13, par: 0.11, seed: 9 },
+  ];
+  for (const L of layers) {
+    ctx.fillStyle = L.col;
+    ctx.beginPath(); ctx.moveTo(-60, hy + 4);
+    for (let x = -60; x <= W + 60; x += 34) {
+      const wx = x + plane.x * L.par * 8 + plane.z * L.par * 0.55;
+      const peak = Math.abs(Math.sin(wx * 0.006 + L.seed)) * 0.75 + Math.abs(Math.sin(wx * 0.017 + L.seed * 2)) * 0.45;
+      ctx.lineTo(x, hy + 4 - H * L.hBase * (0.35 + peak));
+    }
+    ctx.lineTo(W + 60, hy + 4); ctx.closePath(); ctx.fill();
+    // snow caps sparkle
+    ctx.fillStyle = 'rgba(235,244,255,0.20)';
+    for (let x = -60; x <= W + 60; x += 34) {
+      const wx = x + plane.x * L.par * 8 + plane.z * L.par * 0.55;
+      const peak = Math.abs(Math.sin(wx * 0.006 + L.seed)) * 0.75 + Math.abs(Math.sin(wx * 0.017 + L.seed * 2)) * 0.45;
+      if (peak > 0.82) { const y = hy + 4 - H * L.hBase * (0.35 + peak); ctx.beginPath(); ctx.moveTo(x - 13, y + 15); ctx.lineTo(x, y); ctx.lineTo(x + 13, y + 15); ctx.closePath(); ctx.fill(); }
+    }
+  }
+}
+function drawGround() {
+  const def = level.def, hy = horizonY(), f = focal();
+  const bounds = [14, 26, 42, 64, 94, 136, 192, 268, 372, 516, 716, 992, 1370, 1900, 2650];
+  const groundY = dz => hy + plane.y * f / dz;
+  for (let i = bounds.length - 2; i >= 0; i--) {
+    const dzFar = bounds[i + 1], dzNear = bounds[i];
+    const seg = Math.floor((plane.z + dzNear) / 130);
+    ctx.fillStyle = seg % 2 === 0 ? def.snowA : def.snowB;
+    ctx.beginPath();
+    ctx.moveTo(-80, groundY(dzFar)); ctx.lineTo(W + 80, groundY(dzFar));
+    ctx.lineTo(W + 80, groundY(dzNear)); ctx.lineTo(-80, groundY(dzNear));
+    ctx.closePath(); ctx.fill();
+    // frozen fjord / river band
+    const zFar = plane.z + dzFar, zNear = plane.z + dzNear;
+    const pFL = project(fjordCenter(zFar) - 40, 0, zFar), pFR = project(fjordCenter(zFar) + 40, 0, zFar);
+    const pNL = project(fjordCenter(zNear) - 40, 0, zNear), pNR = project(fjordCenter(zNear) + 40, 0, zNear);
+    if (pFL && pFR && pNL && pNR) {
+      ctx.fillStyle = seg % 2 === 0 ? def.water : def.waterHi;
+      ctx.beginPath(); ctx.moveTo(pFL.x, pFL.y); ctx.lineTo(pFR.x, pFR.y); ctx.lineTo(pNR.x, pNR.y); ctx.lineTo(pNL.x, pNL.y); ctx.closePath(); ctx.fill();
+      // moon glitter on the ice
+      if (seg % 3 === 0) {
+        ctx.fillStyle = 'rgba(220,238,255,0.28)';
+        const gx = (pFL.x + pFR.x) / 2 + (hash(seg * 3.3) - 0.5) * Math.abs(pFR.x - pFL.x) * 0.5;
+        ctx.fillRect(gx - Math.max(1, dzNear * 0.004), pFL.y, Math.max(2, 260 / dzNear), Math.max(1, pNL.y - pFL.y));
+      }
+    }
+    // side slopes shading
+    ctx.fillStyle = 'rgba(10,22,40,0.08)';
+    const slopeL = project(fjordCenter(zNear) - 150, 0, zNear), slopeR = project(fjordCenter(zNear) + 150, 0, zNear);
+    if (slopeL) ctx.fillRect(-80, groundY(dzFar), Math.max(0, slopeL.x + 80), groundY(dzNear) - groundY(dzFar));
+    if (slopeR) ctx.fillRect(slopeR.x, groundY(dzFar), W + 80 - slopeR.x, groundY(dzNear) - groundY(dzFar));
+  }
+  // distance haze at horizon
+  const hz = ctx.createLinearGradient(0, hy - 30, 0, hy + H * 0.2);
+  hz.addColorStop(0, 'rgba(160,190,225,0)');
+  hz.addColorStop(0.35, 'rgba(160,190,225,' + (0.18 + def.fog * 0.4) + ')');
+  hz.addColorStop(1, 'rgba(160,190,225,0)');
+  ctx.fillStyle = hz; ctx.fillRect(0, hy - 30, W, H * 0.2 + 30);
+}
+function drawObject(o) {
+  const gh = groundH(o.x, o.z);
+  const p = project(o.x, gh, o.z);
+  if (!p || p.x < -160 || p.x > W + 160) return;
+  const s = p.s * o.s;
+  const flick = 0.75 + 0.25 * Math.sin(G.time * 7 + o.seed * 9);
+  if (o.type === 'pine') {
+    const hgt = 17 * s, wid = 6.5 * s;
+    ctx.fillStyle = 'rgba(8,18,30,0.35)';
+    ctx.beginPath(); ctx.ellipse(p.x + wid * 0.5, p.y, wid * 1.1, Math.max(1, 1.6 * s), 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#4a3220'; ctx.fillRect(p.x - 0.7 * s, p.y - 3.4 * s, 1.4 * s, 3.4 * s);
+    for (let i = 0; i < 3; i++) {
+      const ty = p.y - (3 + i * 4.6) * s, tw = wid * (1 - i * 0.26);
+      ctx.fillStyle = i === 2 ? '#1d4a3a' : '#16382c';
+      ctx.beginPath(); ctx.moveTo(p.x - tw, ty); ctx.lineTo(p.x, ty - 6.4 * s); ctx.lineTo(p.x + tw, ty); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = 'rgba(240,248,255,0.75)';
+      ctx.beginPath(); ctx.moveTo(p.x - tw * 0.42, ty - 3.4 * s); ctx.lineTo(p.x, ty - 6.4 * s); ctx.lineTo(p.x + tw * 0.42, ty - 3.4 * s); ctx.closePath(); ctx.fill();
+    }
+    void hgt;
+  } else if (o.type === 'house') {
+    const w = 13 * s, h = 8 * s;
+    ctx.fillStyle = 'rgba(255,180,90,' + (0.13 * flick) + ')';
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, w * 1.25, Math.max(1.5, 2.6 * s), 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = o.seed % 3 < 1 ? '#5d3b2e' : o.seed % 3 < 2 ? '#6e4433' : '#4e3a34';
+    ctx.fillRect(p.x - w / 2, p.y - h, w, h);
+    ctx.fillStyle = '#e8eef6';
+    ctx.beginPath(); ctx.moveTo(p.x - w * 0.62, p.y - h); ctx.lineTo(p.x, p.y - h - 5.2 * s); ctx.lineTo(p.x + w * 0.62, p.y - h); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#3a2a26'; ctx.fillRect(p.x + w * 0.24, p.y - h - 5.6 * s, 1.8 * s, 3.4 * s);
+    // warm windows
+    ctx.fillStyle = 'rgba(255,196,96,' + flick + ')';
+    const ww = Math.max(1, 1.9 * s), wh = Math.max(1, 2.4 * s);
+    ctx.fillRect(p.x - w * 0.34, p.y - h * 0.68, ww, wh);
+    ctx.fillRect(p.x + w * 0.14, p.y - h * 0.68, ww, wh);
+    if (o.seed % 2 < 1) ctx.fillRect(p.x - ww / 2, p.y - h * 0.34, ww, wh);
+  } else if (o.type === 'lamp') {
+    const h = 9 * s;
+    ctx.strokeStyle = '#22303f'; ctx.lineWidth = Math.max(1, 0.7 * s);
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y - h); ctx.stroke();
+    const gl = ctx.createRadialGradient(p.x, p.y - h, 0, p.x, p.y - h, 9 * s);
+    gl.addColorStop(0, 'rgba(255,205,120,' + (0.8 * flick) + ')'); gl.addColorStop(1, 'rgba(255,205,120,0)');
+    ctx.fillStyle = gl; ctx.beginPath(); ctx.arc(p.x, p.y - h, 9 * s, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffe2ae'; ctx.beginPath(); ctx.arc(p.x, p.y - h, Math.max(1, 1.1 * s), 0, TAU); ctx.fill();
+  } else { // rock
+    ctx.fillStyle = '#5b6a7d';
+    ctx.beginPath();
+    ctx.moveTo(p.x - 6 * s, p.y); ctx.lineTo(p.x - 2.5 * s, p.y - 5.5 * s); ctx.lineTo(p.x + 3 * s, p.y - 6.5 * s);
+    ctx.lineTo(p.x + 6.5 * s, p.y); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(240,248,255,0.8)';
+    ctx.beginPath(); ctx.moveTo(p.x - 2.5 * s, p.y - 5.5 * s); ctx.lineTo(p.x + 3 * s, p.y - 6.5 * s); ctx.lineTo(p.x + 4.4 * s, p.y - 4.2 * s); ctx.lineTo(p.x - 1 * s, p.y - 3.8 * s); ctx.closePath(); ctx.fill();
+  }
+}
+function drawTarget(t, isNext) {
+  const p = project(t.x, 0, t.z);
+  if (!p) return;
+  const rx = t.r * p.s, ry = rx * 0.30;
+  if (!t.done) {
+    // beacon pillar
+    const top = project(t.x, 120, t.z);
+    const grad = ctx.createLinearGradient(0, top.y, 0, p.y);
+    grad.addColorStop(0, 'rgba(255,140,210,0)');
+    grad.addColorStop(1, 'rgba(255,140,210,' + (isNext ? 0.34 : 0.16) + ')');
+    ctx.fillStyle = grad;
+    ctx.fillRect(p.x - Math.max(2, 5 * p.s), top.y, Math.max(4, 10 * p.s), p.y - top.y);
+  }
+  const rings = [[1, 'rgba(255,120,200,0.85)'], [0.65, 'rgba(255,255,255,0.85)'], [0.31, 'rgba(255,80,170,0.95)']];
+  for (const [k, col] of rings) {
+    ctx.strokeStyle = t.done ? 'rgba(120,255,160,0.8)' : col;
+    ctx.lineWidth = Math.max(1.5, 2.6 * p.s);
+    ctx.beginPath(); ctx.ellipse(p.x, p.y, rx * k, ry * k, 0, 0, TAU); ctx.stroke();
+  }
+  ctx.fillStyle = t.done ? '#8dffb0' : '#ff9ed8';
+  ctx.beginPath(); ctx.ellipse(p.x, p.y, Math.max(2, rx * 0.07), Math.max(1, ry * 0.07), 0, 0, TAU); ctx.fill();
+  if (p.dz < 1500) {
+    const dist = Math.round(Math.hypot(t.x - plane.x, t.z - plane.z));
+    text((t.done ? '✓ ' : '✉ ') + t.name + (t.done ? '' : ' · ' + dist + ' m'), p.x, p.y - ry - 16,
+         clamp(15 * Math.min(1, p.s), 10, 16), t.done ? '#a8ffc0' : '#ffd3ec', 'center', '700');
+  }
+}
+function drawGate(gate, idx) {
+  const p = project(gate.x, gate.y, gate.z);
+  if (!p || p.dz > 2800) return;
+  const R = gate.r * p.s;
+  if (R < 3) return;
+  const active = idx === level.nextGate;
+  const pulse = active ? 1 + Math.sin(G.time * 5) * 0.045 : 1;
+  const col = gate.state === 'hit' || gate.state === 'perfect' ? '#69ffa8'
+            : gate.state === 'missed' ? '#ff6b6b' : active ? '#ffd76a' : 'rgba(150,210,255,0.75)';
+  // light posts to the ground
+  const gl = project(gate.x - gate.r, 0, gate.z), gr2 = project(gate.x + gate.r, 0, gate.z);
+  if (gl && gr2) {
+    ctx.strokeStyle = 'rgba(140,220,255,0.28)'; ctx.lineWidth = Math.max(1, 1.4 * p.s);
+    ctx.setLineDash([6 * p.s, 7 * p.s]);
+    ctx.beginPath(); ctx.moveTo(p.x - R, p.y); ctx.lineTo(gl.x, gl.y); ctx.moveTo(p.x + R, p.y); ctx.lineTo(gr2.x, gr2.y); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // glow halo
+  if (active) {
+    const halo = ctx.createRadialGradient(p.x, p.y, R * 0.6, p.x, p.y, R * 1.7);
+    halo.addColorStop(0, 'rgba(255,205,90,0.20)'); halo.addColorStop(1, 'rgba(255,205,90,0)');
+    ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(p.x, p.y, R * 1.7, 0, TAU); ctx.fill();
+  }
+  // double ring with orbiting lamps
+  ctx.strokeStyle = col; ctx.lineWidth = Math.max(2, 3.4 * p.s);
+  ctx.beginPath(); ctx.arc(p.x, p.y, R * pulse, 0, TAU); ctx.stroke();
+  ctx.globalAlpha = 0.55; ctx.lineWidth = Math.max(1, 1.6 * p.s);
+  ctx.beginPath(); ctx.arc(p.x, p.y, R * 0.86 * pulse, 0, TAU); ctx.stroke();
+  ctx.globalAlpha = 1;
+  const lamps = 12;
+  for (let i = 0; i < lamps; i++) {
+    const a = (i / lamps) * TAU + (active ? G.time * 0.7 : 0);
+    const lx = p.x + Math.cos(a) * R * pulse, ly = p.y + Math.sin(a) * R * pulse;
+    const on = active ? (Math.sin(G.time * 6 + i * 1.7) > -0.2) : true;
+    ctx.fillStyle = on ? '#fff3c4' : col;
+    ctx.beginPath(); ctx.arc(lx, ly, Math.max(1.4, 2.2 * p.s), 0, TAU); ctx.fill();
+  }
+  // perfect-centre marker
+  ctx.strokeStyle = active ? 'rgba(140,247,255,0.9)' : 'rgba(160,200,230,0.4)';
+  ctx.lineWidth = Math.max(1, 1.5 * p.s);
+  ctx.beginPath(); ctx.arc(p.x, p.y, R * 0.34, 0, TAU); ctx.stroke();
+  ctx.fillStyle = ctx.strokeStyle;
+  ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1.5, 2 * p.s), 0, TAU); ctx.fill();
+  if (gate.state === 'missed') {
+    ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = Math.max(2, 3 * p.s);
+    ctx.beginPath();
+    ctx.moveTo(p.x - R * 0.4, p.y - R * 0.4); ctx.lineTo(p.x + R * 0.4, p.y + R * 0.4);
+    ctx.moveTo(p.x + R * 0.4, p.y - R * 0.4); ctx.lineTo(p.x - R * 0.4, p.y + R * 0.4); ctx.stroke();
+  }
+  if (active && p.dz < 2400) {
+    text('GATE ' + (idx + 1) + ' · ' + Math.round(p.dz) + ' m', p.x, p.y - R - 20, 15, '#ffe9a8', 'center', '800');
+    // chevrons pointing in
+    ctx.fillStyle = '#ffd76a';
+    for (const sgn of [-1, 1]) {
+      const cxp = p.x + sgn * (R + 16 + Math.sin(G.time * 5) * 4);
+      ctx.beginPath(); ctx.moveTo(cxp, p.y - 9); ctx.lineTo(cxp - sgn * 11, p.y); ctx.lineTo(cxp, p.y + 9); ctx.closePath(); ctx.fill();
+    }
+  }
+}
+function drawCan(can) {
+  if (can.taken) return;
+  const bob = Math.sin(G.time * 2.4 + can.z) * 3;
+  const p = project(can.x, can.y + bob, can.z);
+  if (!p || p.dz > 2200) return;
+  const s = clamp(p.s, 0.35, 2.1);
+  const halo = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, 30 * s);
+  halo.addColorStop(0, 'rgba(120,255,150,0.4)'); halo.addColorStop(1, 'rgba(120,255,150,0)');
+  ctx.fillStyle = halo; ctx.beginPath(); ctx.arc(p.x, p.y, 30 * s, 0, TAU); ctx.fill();
+  ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.sin(G.time * 1.8 + can.z) * 0.18);
+  ctx.fillStyle = '#2fae57'; rr(-8 * s, -11 * s, 16 * s, 22 * s, 3 * s); ctx.fill();
+  ctx.fillStyle = '#1e7a3c'; ctx.fillRect(-8 * s, -11 * s, 16 * s, 5 * s);
+  ctx.strokeStyle = '#d8ffe2'; ctx.lineWidth = Math.max(1, 1.8 * s);
+  ctx.beginPath(); ctx.moveTo(-4.5 * s, -4 * s); ctx.lineTo(4.5 * s, 5 * s); ctx.moveTo(4.5 * s, -4 * s); ctx.lineTo(-4.5 * s, 5 * s); ctx.stroke();
+  ctx.restore();
+  if (p.dz < 1100) text('FUEL', p.x, p.y - 24 * s - 6, 12, '#a8ffc0', 'center', '800');
+}
+function drawFinish() {
+  const z = level.finishZ;
+  const l = project(fjordCenter(z) - 85, 0, z), r = project(fjordCenter(z) + 85, 0, z);
+  const lt = project(fjordCenter(z) - 85, 105, z), rt = project(fjordCenter(z) + 85, 105, z);
+  if (!l || !r || !lt || !rt || l.dz > 2800) return;
+  ctx.fillStyle = '#31435c';
+  ctx.fillRect(l.x - 3 * l.s, lt.y, 6 * l.s, l.y - lt.y);
+  ctx.fillRect(r.x - 3 * r.s, rt.y, 6 * r.s, r.y - rt.y);
+  // chequered banner
+  const bw = rt.x - lt.x, bh = Math.max(8, 15 * lt.s), cells = 14;
+  for (let i = 0; i < cells; i++) for (let j = 0; j < 2; j++) {
+    ctx.fillStyle = (i + j) % 2 ? '#101826' : '#f2f6fc';
+    ctx.fillRect(lt.x + bw * i / cells, lt.y + bh * j / 2, bw / cells + 1, bh / 2 + 1);
+  }
+  if (l.dz < 1900) text('✉ MAIL DEPOT — FINISH', (lt.x + rt.x) / 2, lt.y - 18, 15, '#ffffff', 'center', '800');
+  // landing strip lights
+  for (let i = 0; i < 7; i++) {
+    const p = project(fjordCenter(z) - 30 + i * 10, 1, z + 40);
+    if (p) { ctx.fillStyle = '#ffe2ae'; ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1.4, 1.8 * p.s), 0, TAU); ctx.fill(); }
+  }
+}
+function drawParcels() {
+  for (const p of parcels) {
+    const pr = project(p.x, p.y, p.z);
+    if (!pr) continue;
+    const s = clamp(pr.s, 0.3, 2.3);
+    ctx.save(); ctx.translate(pr.x, pr.y); ctx.rotate(p.landed ? 0.3 : Math.sin(p.spin) * 0.7);
+    ctx.fillStyle = '#c98d4e'; rr(-7 * s, -5.5 * s, 14 * s, 11 * s, 2 * s); ctx.fill();
+    ctx.strokeStyle = '#8a5a28'; ctx.lineWidth = Math.max(1, 1.6 * s);
+    ctx.beginPath(); ctx.moveTo(-7 * s, 0); ctx.lineTo(7 * s, 0); ctx.moveTo(0, -5.5 * s); ctx.lineTo(0, 5.5 * s); ctx.stroke();
+    ctx.fillStyle = '#fff6e0'; ctx.fillRect(1.5 * s, -4.5 * s, 4.4 * s, 3.4 * s);
+    ctx.restore();
+    if (!p.landed) { // little parachute
+      ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(pr.x, pr.y - 12 * s, 9 * s, Math.PI, TAU); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(pr.x - 9 * s, pr.y - 12 * s); ctx.lineTo(pr.x, pr.y - 4 * s);
+      ctx.moveTo(pr.x + 9 * s, pr.y - 12 * s); ctx.lineTo(pr.x, pr.y - 4 * s); ctx.stroke();
+    }
+  }
+}
+function drawPuffs() {
+  for (const p of puffs) {
+    const pr = project(p.x, p.y, p.z);
+    if (!pr) continue;
+    const r = (3 + p.t * 13) * Math.max(0.4, pr.s);
+    ctx.fillStyle = p.boost ? 'rgba(255,170,90,' + (0.35 * (1 - p.t)) + ')' : 'rgba(220,232,245,' + (0.26 * (1 - p.t)) + ')';
+    ctx.beginPath(); ctx.arc(pr.x, pr.y, r, 0, TAU); ctx.fill();
+  }
+}
+
+/* ---------- the mail plane (chase view) ---------- */
+function drawPlane() {
+  const px = W / 2 + plane.roll * W * 0.045;
+  const py = H * 0.665 - plane.pitch * H * 0.045 + Math.sin(G.time * 9) * 1.6;
+  const sc = clamp(H / 800, 0.72, 1.25);
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(plane.roll * 0.52);
+  ctx.scale(sc, sc);
+  // boost flames
+  if (plane.boosting) {
+    const fl = 62 + Math.sin(G.time * 55) * 15;
+    const fg = ctx.createLinearGradient(0, 26, 0, 26 + fl);
+    fg.addColorStop(0, 'rgba(190,240,255,0.95)'); fg.addColorStop(0.35, 'rgba(90,180,255,0.8)'); fg.addColorStop(1, 'rgba(255,140,60,0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath(); ctx.moveTo(-12, 24); ctx.lineTo(0, 26 + fl); ctx.lineTo(12, 24); ctx.closePath(); ctx.fill();
+  }
+  // main wing
+  const wingGrad = ctx.createLinearGradient(-118, 0, 118, 0);
+  wingGrad.addColorStop(0, '#8c2f35'); wingGrad.addColorStop(0.5, '#c94a4a'); wingGrad.addColorStop(1, '#8c2f35');
+  ctx.fillStyle = wingGrad;
+  ctx.beginPath();
+  ctx.moveTo(-118, 16); ctx.quadraticCurveTo(-60, 2, -16, 0); ctx.lineTo(16, 0);
+  ctx.quadraticCurveTo(60, 2, 118, 16); ctx.quadraticCurveTo(119, 25, 108, 27);
+  ctx.quadraticCurveTo(50, 18, 14, 17); ctx.lineTo(-14, 17);
+  ctx.quadraticCurveTo(-50, 18, -108, 27); ctx.quadraticCurveTo(-119, 25, -118, 16);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f4e3c2';   // cream wing stripes
+  ctx.fillRect(-104, 13.5, 30, 5); ctx.fillRect(74, 13.5, 30, 5);
+  // aileron hints
+  ctx.strokeStyle = 'rgba(60,16,20,0.55)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(-96, 20); ctx.lineTo(-58, 15); ctx.moveTo(96, 20); ctx.lineTo(58, 15); ctx.stroke();
+  // wing struts
+  ctx.strokeStyle = '#5d2126'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-14, 22); ctx.lineTo(-56, 12); ctx.moveTo(14, 22); ctx.lineTo(56, 12); ctx.stroke();
+  // fuselage (seen from behind-above, nose away)
+  const fus = ctx.createLinearGradient(-20, 0, 20, 0);
+  fus.addColorStop(0, '#93333a'); fus.addColorStop(0.5, '#d65a52'); fus.addColorStop(1, '#93333a');
+  ctx.fillStyle = fus;
+  ctx.beginPath();
+  ctx.moveTo(0, -58);
+  ctx.quadraticCurveTo(17, -48, 19, -18);
+  ctx.quadraticCurveTo(20, 14, 13, 34);
+  ctx.quadraticCurveTo(6, 46, 0, 47);
+  ctx.quadraticCurveTo(-6, 46, -13, 34);
+  ctx.quadraticCurveTo(-20, 14, -19, -18);
+  ctx.quadraticCurveTo(-17, -48, 0, -58);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f4e3c2'; ctx.fillRect(-3.2, -54, 6.4, 92);  // spine stripe
+  // engine cowling + prop blur ahead of the nose
+  ctx.fillStyle = '#6e252c';
+  ctx.beginPath(); ctx.ellipse(0, -54, 14, 9, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(230,240,250,' + (0.20 + plane.throttle * 0.3) + ')';
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.ellipse(0, -60, 40, 6.5, 0, 0, TAU); ctx.stroke();
+  ctx.fillStyle = '#2c3542'; ctx.beginPath(); ctx.arc(0, -59, 4.5, 0, TAU); ctx.fill();
+  // canopy with pilot silhouette
+  const can = ctx.createLinearGradient(0, -44, 0, -8);
+  can.addColorStop(0, 'rgba(190,230,255,0.95)'); can.addColorStop(1, 'rgba(70,130,180,0.9)');
+  ctx.fillStyle = can;
+  ctx.beginPath(); ctx.ellipse(0, -26, 11.5, 19, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(24,34,52,0.85)';
+  ctx.beginPath(); ctx.arc(0, -22, 6, 0, TAU); ctx.fill();          // helmet
+  ctx.fillStyle = '#e8b04b'; ctx.fillRect(-6, -27, 12, 3.4);        // goggle strap
+  ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.ellipse(0, -26, 11.5, 19, 0, Math.PI * 1.08, Math.PI * 1.62); ctx.stroke();
+  // mail sack behind canopy
+  ctx.fillStyle = '#a8763e';
+  ctx.beginPath(); ctx.ellipse(0, 6, 12, 13, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff6e0'; rr(-6, 0, 12, 9, 2); ctx.fill();
+  text('✉', 0, 4.6, 10, '#b3542e', 'center', '800');
+  // tailplane + fin
+  ctx.fillStyle = '#a83c40';
+  ctx.beginPath();
+  ctx.moveTo(-46, 44); ctx.quadraticCurveTo(0, 34, 46, 44); ctx.quadraticCurveTo(47, 52, 38, 53);
+  ctx.quadraticCurveTo(0, 46, -38, 53); ctx.quadraticCurveTo(-47, 52, -46, 44); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#c94a4a';
+  ctx.beginPath(); ctx.moveTo(0, 22); ctx.quadraticCurveTo(7, 36, 6, 50); ctx.lineTo(-6, 50);
+  ctx.quadraticCurveTo(-7, 36, 0, 22); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f4e3c2'; ctx.beginPath(); ctx.arc(0, 40, 4.6, 0, TAU); ctx.fill();
+  text('✉', 0, 40.4, 7.5, '#b3542e', 'center', '800');
+  // skis
+  ctx.strokeStyle = '#39424f'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-17, 12); ctx.lineTo(-21, 34); ctx.moveTo(17, 12); ctx.lineTo(21, 34); ctx.stroke();
+  ctx.strokeStyle = '#7c4a26'; ctx.lineWidth = 4.4;
+  ctx.beginPath();
+  ctx.moveTo(-30, 40); ctx.quadraticCurveTo(-21, 34, -12, 40);
+  ctx.moveTo(12, 40); ctx.quadraticCurveTo(21, 34, 30, 40); ctx.stroke();
+  ctx.lineCap = 'butt';
+  // navigation lights: red port, green starboard, white tail strobe
+  const strobe = (G.time % 1.15) < 0.07;
+  const lamp = (x, y, col, r) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r * 4);
+    g.addColorStop(0, col); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * 4, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffffff'; ctx.beginPath(); ctx.arc(x, y, r * 0.55, 0, TAU); ctx.fill();
+  };
+  lamp(-116, 20, 'rgba(255,60,60,0.9)', 4);
+  lamp(116, 20, 'rgba(60,255,130,0.9)', 4);
+  if (strobe) lamp(0, 52, 'rgba(255,255,255,0.95)', 5);
+  ctx.restore();
+  // speed lines
+  if (plane.speed > 165 || plane.boosting) {
+    ctx.strokeStyle = 'rgba(220,240,255,0.35)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 14; i++) {
+      const a = hash(i * 7 + Math.floor(G.time * 9)) * TAU;
+      const r0 = H * (0.32 + hash(i * 3 + Math.floor(G.time * 9)) * 0.3);
+      const x = W / 2 + Math.cos(a) * r0 * 1.5, y = H / 2 + Math.sin(a) * r0;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(a) * 42, y + Math.sin(a) * 42); ctx.stroke();
+    }
+  }
+}
+
+/* ---------- HUD ---------- */
+function bar(x, y, w, frac, col, label, val) {
+  text(label, x, y, 11, 'rgba(210,230,250,0.85)', 'left', '700');
+  ctx.fillStyle = 'rgba(8,16,30,0.72)'; rr(x + 52, y - 6, w, 12, 6); ctx.fill();
+  ctx.fillStyle = col; if (frac > 0.01) { rr(x + 52, y - 6, Math.max(10, w * clamp(frac, 0, 1)), 12, 6); ctx.fill(); }
+  ctx.strokeStyle = 'rgba(160,200,240,0.4)'; ctx.lineWidth = 1; rr(x + 52, y - 6, w, 12, 6); ctx.stroke();
+  text(val, x + 58 + w, y, 11.5, '#eaf4ff', 'left', '700');
+}
+function dial(cx, cy, r, frac, label, val, col) {
+  ctx.fillStyle = 'rgba(8,16,30,0.78)'; ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,200,240,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+  for (let i = 0; i <= 10; i++) {
+    const a = Math.PI * 0.75 + (i / 10) * Math.PI * 1.5;
+    ctx.strokeStyle = i >= 8 ? '#ff8a7a' : 'rgba(210,230,250,0.8)'; ctx.lineWidth = i % 5 === 0 ? 2.2 : 1.2;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * (r - 3), cy + Math.sin(a) * (r - 3));
+    ctx.lineTo(cx + Math.cos(a) * (r - (i % 5 === 0 ? 10 : 7)), cy + Math.sin(a) * (r - (i % 5 === 0 ? 10 : 7)));
+    ctx.stroke();
+  }
+  const a = Math.PI * 0.75 + clamp(frac, 0, 1) * Math.PI * 1.5;
+  ctx.strokeStyle = col || '#ffd76a'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a) * (r - 9), cy + Math.sin(a) * (r - 9)); ctx.stroke();
+  ctx.lineCap = 'butt';
+  ctx.fillStyle = '#eaf4ff'; ctx.beginPath(); ctx.arc(cx, cy, 3.4, 0, TAU); ctx.fill();
+  text(label, cx, cy + r * 0.52, 9.5, 'rgba(190,215,245,0.9)', 'center', '700');
+  text(val, cx, cy - r * 0.44, 13, '#ffffff', 'center', '800');
+}
+function drawAttitude(cx, cy, r) {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.clip();
+  ctx.translate(cx, cy); ctx.rotate(-plane.roll * 0.85);
+  const off = plane.pitch * r * 0.55;
+  ctx.fillStyle = '#2c5a8e'; ctx.fillRect(-r * 1.6, -r * 1.6 + off, r * 3.2, r * 1.6);
+  ctx.fillStyle = '#7a5a38'; ctx.fillRect(-r * 1.6, off, r * 3.2, r * 1.6);
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(-r * 1.6, off - 1.2, r * 3.2, 2.4);
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 1.6;
+  for (const k of [-0.5, -0.25, 0.25, 0.5]) {
+    ctx.beginPath(); ctx.moveTo(-r * 0.34, off + k * r); ctx.lineTo(r * 0.34, off + k * r); ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(160,200,240,0.6)'; ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.stroke();
+  // fixed plane symbol
+  ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3.2; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx - r * 0.62, cy); ctx.lineTo(cx - r * 0.2, cy); ctx.lineTo(cx - r * 0.2, cy + r * 0.14);
+  ctx.moveTo(cx + r * 0.62, cy); ctx.lineTo(cx + r * 0.2, cy); ctx.lineTo(cx + r * 0.2, cy + r * 0.14);
+  ctx.stroke(); ctx.lineCap = 'butt';
+  ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(cx, cy, 3.2, 0, TAU); ctx.fill();
+}
+function fmtTime(s) {
+  const m = Math.floor(s / 60), ss = Math.floor(s % 60);
+  return m + ':' + String(ss).padStart(2, '0');
+}
+function drawHUD() {
+  const def = level.def;
+  /* top-left: score block */
+  ctx.fillStyle = 'rgba(6,13,26,0.62)'; rr(14, 12, 252, 104, 12); ctx.fill();
+  ctx.strokeStyle = 'rgba(140,190,240,0.35)'; ctx.lineWidth = 1; rr(14, 12, 252, 104, 12); ctx.stroke();
+  text('SCORE', 28, 32, 11, 'rgba(180,210,245,0.85)', 'left', '700');
+  text(G.score.toLocaleString('en-US'), 28, 56, 27, '#ffffff', 'left', '800');
+  text('BEST ' + Math.max(G.best, G.score).toLocaleString('en-US'), 150, 56, 12, 'rgba(200,225,250,0.8)', 'left', '700');
+  text('◯ Gates ' + G.gatesHit + '/' + def.gates + (G.gatesMissed ? '  (missed ' + G.gatesMissed + ')' : ''), 28, 82, 13.5, '#ffe9a8', 'left', '700');
+  text('✉ Parcels ' + G.dropsHit + '/' + def.drops + '   ⏱ ' + fmtTime(G.timer) + ' / par ' + fmtTime(def.par), 28, 101, 13.5, '#ffd3ec', 'left', '700');
+  if (G.combo > 1) {
+    const pulse = 1 + Math.sin(G.time * 8) * 0.06;
+    ctx.save(); ctx.translate(300, 44); ctx.scale(pulse, pulse);
+    text('COMBO ×' + G.combo, 0, 0, 21, '#8ff7ff', 'left', '900');
+    ctx.restore();
+    ctx.fillStyle = 'rgba(8,16,30,0.7)'; rr(300, 58, 110, 7, 3.5); ctx.fill();
+    ctx.fillStyle = '#8ff7ff'; rr(300, 58, 110 * clamp(G.comboTimer / 15, 0, 1), 7, 3.5); ctx.fill();
+  }
+  /* compass strip top-centre */
+  const cw = 340, cx0 = W / 2 - cw / 2;
+  ctx.fillStyle = 'rgba(6,13,26,0.62)'; rr(cx0, 12, cw, 40, 10); ctx.fill();
+  ctx.strokeStyle = 'rgba(140,190,240,0.35)'; rr(cx0, 12, cw, 40, 10); ctx.stroke();
+  const names = { 0: 'N', 45: 'NE', 90: 'E', 135: 'SE', 180: 'S', 225: 'SW', 270: 'W', 315: 'NW' };
+  ctx.save(); rr(cx0 + 4, 14, cw - 8, 36, 8); ctx.clip();
+  for (let d = -75; d <= 75; d += 5) {
+    const hd = ((Math.round((plane.heading + d) / 5) * 5) % 360 + 360) % 360;
+    const x = W / 2 + (hd - plane.heading + (hd - plane.heading > 180 ? -360 : hd - plane.heading < -180 ? 360 : 0)) * 2.1;
+    if (hd % 45 === 0) text(names[hd], x, 32, 14, hd === 0 ? '#ffd76a' : '#eaf4ff', 'center', '800');
+    else if (hd % 15 === 0) { ctx.fillStyle = 'rgba(220,238,255,0.85)'; ctx.fillRect(x - 0.8, 20, 1.6, 9); }
+    else { ctx.fillStyle = 'rgba(220,238,255,0.4)'; ctx.fillRect(x - 0.6, 23, 1.2, 6); }
+  }
+  ctx.restore();
+  ctx.fillStyle = '#ffd76a';
+  ctx.beginPath(); ctx.moveTo(W / 2 - 7, 12); ctx.lineTo(W / 2 + 7, 12); ctx.lineTo(W / 2, 22); ctx.closePath(); ctx.fill();
+  text('HDG ' + String(Math.round(plane.heading)).padStart(3, '0') + '°', W / 2, 66, 12.5, 'rgba(230,244,255,0.92)', 'center', '700');
+  if (def.wind > 0) {
+    const dir = G.windNow >= 0 ? '>>' : '<<';
+    text('WIND ' + dir + ' ' + Math.abs(Math.round(G.windNow)) + ' kt', W / 2, 86, 12.5, '#a8e6ff', 'center', '700');
+  }
+  /* minimap top-right */
+  const mw = 118, mh = 168, mx = W - mw - 14, my = 12;
+  ctx.fillStyle = 'rgba(6,13,26,0.62)'; rr(mx, my, mw, mh, 12); ctx.fill();
+  ctx.strokeStyle = 'rgba(140,190,240,0.35)'; rr(mx, my, mw, mh, 12); ctx.stroke();
+  text('ROUTE', mx + mw / 2, my + 14, 10.5, 'rgba(180,210,245,0.9)', 'center', '700');
+  const mapY = z => my + mh - 16 - (z / level.finishZ) * (mh - 44);
+  const mapX = x => mx + mw / 2 + x * 0.34;
+  ctx.strokeStyle = 'rgba(120,180,230,0.5)'; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  level.gates.forEach((g, i) => { if (i === 0) ctx.moveTo(mapX(g.x), mapY(g.z)); else ctx.lineTo(mapX(g.x), mapY(g.z)); });
+  ctx.stroke(); ctx.setLineDash([]);
+  for (const t of level.targets) {
+    ctx.fillStyle = t.done ? '#69ffa8' : '#ff9ed8';
+    ctx.fillRect(mapX(t.x) - 3.5, mapY(t.z) - 3.5, 7, 7);
+  }
+  level.gates.forEach((g, i) => {
+    ctx.fillStyle = g.state === 'hit' || g.state === 'perfect' ? '#69ffa8' : g.state === 'missed' ? '#ff6b6b'
+                  : i === level.nextGate ? '#ffd76a' : 'rgba(170,215,255,0.8)';
+    ctx.beginPath(); ctx.arc(mapX(g.x), mapY(g.z), i === level.nextGate ? 5 : 3.4, 0, TAU); ctx.fill();
+    if (i === level.nextGate) { ctx.strokeStyle = '#fff3c4'; ctx.lineWidth = 1.6; ctx.beginPath(); ctx.arc(mapX(g.x), mapY(g.z), 8 + Math.sin(G.time * 5) * 1.6, 0, TAU); ctx.stroke(); }
+  });
+  ctx.fillStyle = '#ffffff';
+  ctx.save(); ctx.translate(mapX(plane.x), mapY(plane.z)); ctx.rotate(plane.roll * 0.5);
+  ctx.beginPath(); ctx.moveTo(0, -7); ctx.lineTo(5, 6); ctx.lineTo(0, 3); ctx.lineTo(-5, 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  /* next-gate arrow */
+  const gate = level.gates[level.nextGate];
+  if (gate && G.state === 'play') {
+    const p = project(gate.x, gate.y, gate.z);
+    const dist = Math.round(gate.z - plane.z);
+    let ax, ay, ang;
+    if (p && p.x > 70 && p.x < W - 70 && p.y > 90 && p.y < H - 190) {
+      ax = p.x; ay = p.y - gate.r * p.s - 52; ang = Math.PI / 2;
+      ctx.fillStyle = '#ffd76a';
+      ctx.beginPath(); ctx.moveTo(ax - 11, ay); ctx.lineTo(ax + 11, ay); ctx.lineTo(ax, ay + 15 + Math.sin(G.time * 6) * 3); ctx.closePath(); ctx.fill();
+    } else {
+      const tx = p ? p.x : (gate.x > plane.x ? W : 0), ty = p ? p.y : H * 0.4;
+      ang = Math.atan2(ty - H * 0.52, tx - W / 2);
+      const rad = Math.min(W, H) * 0.30;
+      ax = W / 2 + Math.cos(ang) * rad; ay = H * 0.52 + Math.sin(ang) * rad;
+      ctx.save(); ctx.translate(ax, ay); ctx.rotate(ang);
+      ctx.fillStyle = '#ffd76a';
+      ctx.beginPath(); ctx.moveTo(17, 0); ctx.lineTo(-9, -11); ctx.lineTo(-3, 0); ctx.lineTo(-9, 11); ctx.closePath(); ctx.fill();
+      ctx.restore();
+      text(dist + ' m', ax, ay + 26, 13, '#ffe9a8', 'center', '800');
+    }
+  } else if (!gate && G.state === 'play') {
+    text('▼ FINISH AHEAD — ' + Math.max(0, Math.round(level.finishZ - plane.z)) + ' m', W / 2, 112, 16, '#a8ffc0', 'center', '800');
+  }
+  /* warnings + message */
+  if (G.stall && G.state === 'play' && Math.sin(G.time * 10) > -0.35) {
+    ctx.fillStyle = 'rgba(120,16,16,0.82)'; rr(W / 2 - 150, H * 0.24, 300, 46, 10); ctx.fill();
+    text('⚠ STALL — DIVE + POWER ⚠', W / 2, H * 0.24 + 23, 19, '#ffe2dc', 'center', '900');
+  } else if (plane.fuel < 18 && G.state === 'play' && Math.sin(G.time * 6) > -0.2) {
+    ctx.fillStyle = 'rgba(120,70,10,0.82)'; rr(W / 2 - 130, H * 0.24, 260, 42, 10); ctx.fill();
+    text(plane.fuel <= 0 ? '⛽ TANK DRY — GLIDE!' : '⛽ LOW FUEL', W / 2, H * 0.24 + 21, 18, '#ffedd0', 'center', '900');
+  } else if (plane.hull < 30 && G.state === 'play') {
+    ctx.fillStyle = 'rgba(120,16,16,0.75)'; rr(W / 2 - 130, H * 0.24, 260, 42, 10); ctx.fill();
+    text('🔧 HULL CRITICAL', W / 2, H * 0.24 + 21, 18, '#ffe2dc', 'center', '900');
+  }
+  if (G.messageT > 0 && G.message) {
+    ctx.globalAlpha = clamp(G.messageT, 0, 1);
+    const wpx = Math.max(280, G.message.length * 8.4);
+    ctx.fillStyle = 'rgba(6,13,26,0.72)'; rr(W / 2 - wpx / 2, H * 0.155, wpx, 36, 18); ctx.fill();
+    text(G.message, W / 2, H * 0.155 + 18, 15.5, '#eaf6ff', 'center', '700');
+    ctx.globalAlpha = 1;
+  }
+  /* popups */
+  for (const p of popups) {
+    const pr = project(p.x, p.y + p.t * 16, p.z);
+    if (!pr) continue;
+    ctx.globalAlpha = clamp(1.9 - p.t, 0, 1);
+    text(p.text, pr.x, pr.y, clamp(21 * Math.min(1.2, pr.s + 0.35), 13, 25), p.color, 'center', '900');
+    ctx.globalAlpha = 1;
+  }
+  drawPanel();
+  if (G.help) drawHelp();
+}
+function drawPanel() {
+  const pw = Math.min(760, W - 28), ph = 128, px = (W - pw) / 2, py = H - ph - 12;
+  const grad = ctx.createLinearGradient(0, py, 0, py + ph);
+  grad.addColorStop(0, 'rgba(16,28,48,0.88)'); grad.addColorStop(1, 'rgba(7,14,28,0.92)');
+  ctx.fillStyle = grad; rr(px, py, pw, ph, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(150,200,245,0.45)'; ctx.lineWidth = 1.4; rr(px, py, pw, ph, 16); ctx.stroke();
+  // rivets
+  ctx.fillStyle = 'rgba(190,220,250,0.5)';
+  for (const [rx, ry] of [[px + 12, py + 12], [px + pw - 12, py + 12], [px + 12, py + ph - 12], [px + pw - 12, py + ph - 12]]) {
+    ctx.beginPath(); ctx.arc(rx, ry, 2.6, 0, TAU); ctx.fill();
+  }
+  drawAttitude(px + 74, py + 58, 42);
+  dial(px + 178, py + 58, 40, plane.speed / 220, 'KT', String(Math.round(plane.speed)), plane.speed < 64 ? '#ff8a7a' : '#ffd76a');
+  dial(px + 276, py + 58, 40, (plane.y * 10) / 2400, 'ALT FT', String(Math.round(plane.y * 10)), '#8ff7ff');
+  /* digital readouts */
+  const dx = px + 332;
+  const vsFpm = Math.round(plane.vy * 55);
+  const rows = [
+    ['ALT', Math.round(plane.y * 10) + ' ft'], ['SPD', Math.round(plane.speed) + ' kt'],
+    ['HDG', String(Math.round(plane.heading)).padStart(3, '0') + '°'],
+    ['V/S', (vsFpm >= 0 ? '+' : '') + vsFpm + ' fpm'],
+  ];
+  rows.forEach((r, i) => {
+    const ry = py + 26 + i * 25;
+    text(r[0], dx, ry, 11, 'rgba(180,210,245,0.85)', 'left', '700');
+    text(r[1], dx + 42, ry, 14.5, i === 3 && vsFpm < -500 ? '#ffb09a' : '#ffffff', 'left', '800');
+  });
+  // VS tape
+  const tx = dx + 128, ty = py + 16, th = 96;
+  ctx.fillStyle = 'rgba(8,16,30,0.8)'; rr(tx, ty, 16, th, 6); ctx.fill();
+  ctx.fillStyle = 'rgba(160,200,240,0.5)'; ctx.fillRect(tx + 2, ty + th / 2 - 0.8, 12, 1.6);
+  const vsFrac = clamp(vsFpm / 1600, -1, 1);
+  ctx.fillStyle = vsFpm >= 0 ? '#69ffa8' : '#ffb09a';
+  const vh = Math.abs(vsFrac) * th / 2;
+  ctx.fillRect(tx + 3, vsFpm >= 0 ? ty + th / 2 - vh : ty + th / 2, 10, Math.max(2, vh));
+  text('V/S', tx + 8, ty + th + 10, 9.5, 'rgba(190,215,245,0.9)', 'center', '700');
+  /* bars */
+  const bx = px + pw - 252, bw = 118;
+  bar(bx, py + 28, bw, plane.throttle, '#ffd76a', 'THR', Math.round(plane.throttle * 100) + '%');
+  bar(bx, py + 52, bw, plane.fuel / 100, plane.fuel < 18 ? '#ff7a66' : '#69d98a', 'FUEL', Math.round(plane.fuel) + '');
+  bar(bx, py + 76, bw, plane.hull / 100, plane.hull < 30 ? '#ff7a66' : '#7ab8ff', 'HULL', Math.round(plane.hull) + '');
+  bar(bx, py + 100, bw, plane.boost / 100, '#c49aff', 'BOOST', Math.round(plane.boost) + '');
+  /* parcels aboard */
+  text('✉'.repeat(Math.max(0, plane.packages)) || '—', px + 74, py + 113, 14, '#ffd3ec', 'center', '700');
+  text(G.muted ? 'M: sound off' : 'H: help · P: pause', px + pw - 126, py + 116, 10.5, 'rgba(180,210,245,0.65)', 'center', '600');
+}
+function drawHelp() {
+  const w = 520, h = 330, x = (W - w) / 2, y = (H - h) / 2;
+  ctx.fillStyle = 'rgba(5,11,24,0.94)'; rr(x, y, w, h, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(150,200,245,0.5)'; rr(x, y, w, h, 16); ctx.stroke();
+  text('CONTROLS', W / 2, y + 34, 22, '#ffd76a', 'center', '900');
+  const lines = [
+    ['← → / A D', 'Bank left / right'], ['↑ ↓ / W S', 'Climb / dive'],
+    ['Mouse drag', 'Steer'], ['Shift / Ctrl (or + / −)', 'Throttle up / down'],
+    ['Space (hold)', 'Boost — limited meter'], ['X or B', 'Drop parcel on the village target'],
+    ['Enter', 'Start / next route'], ['P or Esc', 'Pause'],
+    ['R', 'Restart route'], ['M', 'Mute'], ['H', 'This help'],
+  ];
+  lines.forEach((l, i) => {
+    text(l[0], x + 36, y + 72 + i * 23, 14.5, '#8ff7ff', 'left', '700');
+    text(l[1], x + 250, y + 72 + i * 23, 14.5, '#eaf4ff', 'left', '600');
+  });
+}
+
+/* ---------- screens ---------- */
+function panelBox(w, h) {
+  const x = (W - w) / 2, y = (H - h) / 2;
+  ctx.fillStyle = 'rgba(5,12,26,0.82)'; rr(x, y, w, h, 20); ctx.fill();
+  ctx.strokeStyle = 'rgba(150,205,250,0.5)'; ctx.lineWidth = 1.6; rr(x, y, w, h, 20); ctx.stroke();
+  return { x, y };
+}
+function starsRow(cx, cy, n, size) {
+  for (let i = 0; i < 3; i++) {
+    const x = cx + (i - 1) * size * 2.3;
+    const filled = i < n;
+    const pop = filled ? 1 + Math.max(0, Math.sin(G.time * 3 + i)) * 0.05 : 1;
+    ctx.save(); ctx.translate(x, cy); ctx.scale(pop, pop); ctx.rotate(-Math.PI / 2);
+    ctx.beginPath();
+    for (let k = 0; k < 10; k++) {
+      const r = k % 2 === 0 ? size : size * 0.45, a = (k / 10) * TAU;
+      if (k === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r); else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fillStyle = filled ? '#ffd76a' : 'rgba(140,170,210,0.28)';
+    ctx.fill();
+    ctx.strokeStyle = filled ? '#fff0bc' : 'rgba(160,195,235,0.5)'; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.restore();
+  }
+}
+function drawTitle() {
+  const bob = Math.sin(G.time * 0.9) * 5;
+  text('✉  AURORA COURIER  ✉', W / 2, H * 0.20 + bob, clamp(W * 0.052, 34, 68), '#ffffff', 'center', '900', 'Georgia, "Times New Roman", serif');
+  text('—  NIGHT MAIL RUN  —', W / 2, H * 0.20 + 52 + bob, clamp(W * 0.02, 15, 25), '#8ff7ff', 'center', '700');
+  text('Thread the light gates under the aurora. Drop the parcels. Bring her home before dawn.',
+       W / 2, H * 0.20 + 88 + bob, 16.5, 'rgba(225,242,255,0.92)', 'center', '600');
+  // route cards
+  const cw = Math.min(252, (W - 120) / 3), ch = 118, cy = H * 0.47;
+  LEVELS.forEach((lv, i) => {
+    const x = W / 2 + (i - 1) * (cw + 18) - cw / 2;
+    ctx.fillStyle = 'rgba(6,14,30,0.78)'; rr(x, cy, cw, ch, 14); ctx.fill();
+    ctx.strokeStyle = ['rgba(110,255,190,0.55)', 'rgba(160,210,255,0.55)', 'rgba(255,190,130,0.6)'][i];
+    ctx.lineWidth = 1.6; rr(x, cy, cw, ch, 14); ctx.stroke();
+    text(['🌌', '🌨', '🌅'][i] + '  ' + lv.name.split('—')[1].trim(), x + cw / 2, cy + 26, 16.5, '#ffffff', 'center', '800');
+    text(lv.gates + ' light gates · ' + lv.drops + ' parcels', x + cw / 2, cy + 52, 13.5, '#cfe6ff', 'center', '600');
+    text(i === 0 ? 'calm fjord night' : i === 1 ? 'blizzard crosswind' : 'dawn, fading aurora', x + cw / 2, cy + 74, 13, 'rgba(190,218,248,0.85)', 'center', '600');
+    if (G.stars[i]) starsRow(x + cw / 2, cy + 98, G.stars[i], 10);
+    else text('par ' + fmtTime(lv.par), x + cw / 2, cy + 98, 12.5, 'rgba(170,205,240,0.8)', 'center', '600');
+  });
+  const blink = Math.sin(G.time * 3.4) > -0.45;
+  if (blink) text('▶  PRESS ENTER OR CLICK TO FLY  ◀', W / 2, H * 0.795, 21, '#ffd76a', 'center', '900');
+  if (G.best > 0) text('Best night: ' + G.best.toLocaleString('en-US') + ' pts', W / 2, H * 0.20 + 118 + bob, 15, '#a8ffc0', 'center', '700');
+  text('←→ bank · ↑↓ climb/dive · Shift/Ctrl throttle · Space boost · X drop parcel · P pause · R restart · M mute · H help',
+       W / 2, H - 34, 13.5, 'rgba(215,238,255,0.9)', 'center', '600');
+}
+function drawIntro() {
+  const def = level.def;
+  const { y } = panelBox(620, 300);
+  text(def.name, W / 2, y + 52, 30, '#ffffff', 'center', '900', 'Georgia, serif');
+  // wrap subtitle
+  const words = def.sub.split(' '); let line = '', ly = y + 96;
+  for (const w of words) {
+    if ((line + ' ' + w).length > 62) { text(line, W / 2, ly, 15.5, '#cfe6ff', 'center', '600'); ly += 24; line = w; }
+    else line = line ? line + ' ' + w : w;
+  }
+  if (line) text(line, W / 2, ly, 15.5, '#cfe6ff', 'center', '600');
+  text('◯ ' + def.gates + ' light gates in order      ✉ ' + def.drops + ' parcels (' + plane.packages + ' aboard)      ⏱ par ' + fmtTime(def.par),
+       W / 2, y + 176, 16, '#ffe9a8', 'center', '700');
+  text(def.wind > 0 ? '⚠ Crosswind up to ~' + Math.round(def.wind * 1.5) + ' kt — watch the WIND readout.' : 'Calm air. Centre of the gate = PERFECT bonus.',
+       W / 2, y + 206, 14.5, '#a8e6ff', 'center', '600');
+  if (Math.sin(G.time * 3.4) > -0.45) text('▶ ENTER — TAKE OFF', W / 2, y + 256, 20, '#ffd76a', 'center', '900');
+}
+function drawLevelEnd() {
+  const def = level.def, b = G.breakdown || { timeBonus: 0, hullBonus: 0, dropBonus: 0, gateBonus: 0 };
+  const last = G.levelIdx === LEVELS.length - 1;
+  const { y } = panelBox(600, 430);
+  text(last ? '🌅 DAWN — ALL MAIL DELIVERED!' : '✉ ROUTE COMPLETE', W / 2, y + 48, 29, '#ffffff', 'center', '900', 'Georgia, serif');
+  text(def.name, W / 2, y + 82, 15.5, '#a8e6ff', 'center', '700');
+  starsRow(W / 2, y + 126, G.stars[G.levelIdx] || 1, 24);
+  const rows = [
+    ['Gates threaded', G.gatesHit + ' / ' + def.gates + (G.perfects ? '  (' + G.perfects + ' PERFECT)' : '')],
+    ['Parcels delivered', G.dropsHit + ' / ' + def.drops],
+    ['Time', fmtTime(G.timer) + '  (par ' + fmtTime(def.par) + ')'],
+    ['Time bonus', '+' + b.timeBonus], ['Hull bonus (' + Math.round(plane.hull) + '%)', '+' + b.hullBonus],
+  ];
+  if (b.dropBonus) rows.push(['All parcels bonus', '+' + b.dropBonus]);
+  if (b.gateBonus) rows.push(['Clean sweep bonus', '+' + b.gateBonus]);
+  rows.forEach((r, i) => {
+    text(r[0], W / 2 - 210, y + 168 + i * 27, 15.5, 'rgba(205,230,252,0.9)', 'left', '600');
+    text(r[1], W / 2 + 210, y + 168 + i * 27, 15.5, '#ffffff', 'right', '800');
+  });
+  const sy = y + 168 + rows.length * 27 + 12;
+  text('Route score  ' + G.levelScore.toLocaleString('en-US') + '      Night total  ' + G.score.toLocaleString('en-US'),
+       W / 2, sy, 18, '#ffd76a', 'center', '900');
+  if (Math.sin(G.time * 3.4) > -0.45)
+    text(last ? '▶ ENTER — SEE THE NIGHT\'S RESULT' : '▶ ENTER — NEXT ROUTE     (R replay this route)', W / 2, y + 398, 17.5, '#8ff7ff', 'center', '800');
+}
+function drawEnd() {
+  const { y } = panelBox(620, 400);
+  text('✉ THE NIGHT MAIL IS HOME ✉', W / 2, y + 54, 30, '#ffffff', 'center', '900', 'Georgia, serif');
+  starsRow(W / 2, y + 112, Math.min(3, Math.round(G.campaignStars / 3)), 26);
+  text(G.campaignStars + ' of 9 stars across the three routes', W / 2, y + 152, 15.5, '#cfe6ff', 'center', '600');
+  LEVELS.forEach((lv, i) => {
+    text(lv.name, W / 2 - 220, y + 192 + i * 30, 15, 'rgba(205,230,252,0.9)', 'left', '600');
+    text('★'.repeat(G.stars[i] || 0) + '☆'.repeat(3 - (G.stars[i] || 0)), W / 2 + 220, y + 192 + i * 30, 17, '#ffd76a', 'right', '800');
+  });
+  text('FINAL SCORE  ' + G.score.toLocaleString('en-US'), W / 2, y + 302, 25, '#ffd76a', 'center', '900');
+  text(G.score >= G.best && G.best > 0 ? '★ New best night! ★' : 'Best night: ' + G.best.toLocaleString('en-US'),
+       W / 2, y + 334, 15.5, '#a8ffc0', 'center', '700');
+  if (Math.sin(G.time * 3.4) > -0.45) text('▶ ENTER — BACK TO THE HANGAR', W / 2, y + 368, 17, '#8ff7ff', 'center', '800');
+}
+function drawCrashed() {
+  const { y } = panelBox(580, 300);
+  text('💥 DOWN IN THE SNOW', W / 2, y + 56, 30, '#ffb09a', 'center', '900', 'Georgia, serif');
+  text(G.crashReason || 'The little mail plane came to grief.', W / 2, y + 102, 16, '#eaf4ff', 'center', '600');
+  text('Score so far: ' + G.score.toLocaleString('en-US') + '   ·   Gates ' + G.gatesHit + '/' + level.def.gates +
+       '   ·   Parcels ' + G.dropsHit + '/' + level.def.drops, W / 2, y + 146, 15.5, '#cfe6ff', 'center', '600');
+  text('The villages light a lantern and dig you out. The mail must go through!', W / 2, y + 182, 14.5, 'rgba(200,226,250,0.9)', 'center', '600');
+  if (Math.sin(G.time * 3.4) > -0.45) text('▶ ENTER — FLY THE ROUTE AGAIN', W / 2, y + 244, 19, '#ffd76a', 'center', '900');
+}
+function drawPaused() {
+  ctx.fillStyle = 'rgba(4,9,20,0.55)'; ctx.fillRect(0, 0, W, H);
+  const { y } = panelBox(460, 240);
+  text('⏸ PAUSED', W / 2, y + 56, 30, '#ffffff', 'center', '900', 'Georgia, serif');
+  text('The aurora waits for no one — well, just this once.', W / 2, y + 98, 14.5, '#cfe6ff', 'center', '600');
+  text('P / Esc resume · R restart route · H help · M mute', W / 2, y + 150, 15, '#ffe9a8', 'center', '700');
+}
+
+/* ---------- render ---------- */
+function render() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate((Math.random() - 0.5) * G.shake * 15, (Math.random() - 0.5) * G.shake * 11);
+  // slight world roll for bank feel
+  ctx.translate(W / 2, H * 0.55); ctx.rotate(-plane.roll * 0.055); ctx.translate(-W / 2, -H * 0.55);
+  drawSky();
+  drawMountains();
+  drawGround();
+  // far-to-near: targets, finish, objects, cans, gates
+  const drawables = [];
+  const menuBackdrop = G.state === 'title' || G.state === 'end';
+  for (const t of level.targets) if (!menuBackdrop && t.z > plane.z + 75) drawables.push({ z: t.z, fn: () => drawTarget(t, !t.done && level.targets.find(q => !q.done) === t) });
+  if (!menuBackdrop && level.finishZ > plane.z + 60) drawables.push({ z: level.finishZ, fn: drawFinish });
+  for (const o of level.objects) if (o.z > plane.z + 68 && o.z < plane.z + 2400) drawables.push({ z: o.z, fn: () => drawObject(o) });
+  if (!menuBackdrop) for (const c of level.cans) if (!c.taken && c.z > plane.z + 70) drawables.push({ z: c.z, fn: () => drawCan(c) });
+  if (!menuBackdrop) level.gates.forEach((g, i) => { if (g.z > plane.z + 34) drawables.push({ z: g.z, fn: () => drawGate(g, i) }); });
+  drawables.sort((a, b) => b.z - a.z);
+  for (const d of drawables) d.fn();
+  drawParcels();
+  drawPuffs();
+  ctx.restore();
+
+  // blizzard fog wash
+  if (level.def.fog > 0) {
+    const fg = ctx.createLinearGradient(0, 0, 0, H);
+    fg.addColorStop(0, 'rgba(190,208,228,' + (level.def.fog * 0.30) + ')');
+    fg.addColorStop(0.5, 'rgba(190,208,228,' + (level.def.fog * 0.16) + ')');
+    fg.addColorStop(1, 'rgba(190,208,228,' + (level.def.fog * 0.05) + ')');
+    ctx.fillStyle = fg; ctx.fillRect(0, 0, W, H);
+  }
+  drawPlane();
+  // snowfall
+  ctx.fillStyle = 'rgba(245,250,255,0.9)';
+  for (const f of snowflakes) { ctx.beginPath(); ctx.arc(f.x, f.y, f.s, 0, TAU); ctx.fill(); }
+  // damage flash + vignette
+  if (G.flash > 0) { ctx.fillStyle = 'rgba(255,60,40,' + (G.flash * 0.4) + ')'; ctx.fillRect(0, 0, W, H); }
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.42, W / 2, H / 2, Math.max(W, H) * 0.78);
+  vg.addColorStop(0, 'rgba(0,0,10,0)'); vg.addColorStop(1, 'rgba(0,0,16,0.42)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  if (G.state === 'play' || G.state === 'paused') drawHUD();
+  if (G.state === 'title') drawTitle();
+  else if (G.state === 'intro') drawIntro();
+  else if (G.state === 'levelEnd') drawLevelEnd();
+  else if (G.state === 'end') drawEnd();
+  else if (G.state === 'crashed') drawCrashed();
+  if (G.state === 'paused') drawPaused();
+}
+
+/* ---------- deterministic screenshot staging ---------- */
+function stageShot(kind) {
+  G.time = 15.0;
+  if (kind === 'title') {
+    startLevel(0, false); G.state = 'title'; G.best = 18450; G.stars = [3, 2, 0];
+    plane.z = 1500; plane.x = fjordCenter(1500) + 18; plane.y = 116; plane.roll = 0.22; plane.pitch = 0.08;
+  } else if (kind === 'play') {
+    startLevel(0, false); G.state = 'play';
+    const g = level.gates[2];
+    plane.z = g.z - 360; plane.x = g.x - 42; plane.y = g.y + 14; plane.roll = 0.34; plane.pitch = 0.1;
+    plane.speed = 138; plane.throttle = 0.72; plane.fuel = 78; plane.hull = 92; plane.boost = 64; plane.packages = 3;
+    level.gates[0].state = 'perfect'; level.gates[1].state = 'hit'; level.nextGate = 2;
+    G.score = 2840; G.combo = 4; G.comboTimer = 10; G.gatesHit = 2; G.perfects = 1; G.timer = 41; G.best = 18450;
+    level.targets[0].done = true; G.dropsHit = 1;
+    parcels.push({ x: plane.x + 44, y: plane.y - 48, z: plane.z + 270, vx: 0, vy: -10, vz: 60, spin: 1.2, landed: 0 });
+    say('Parcel away! (3 left)');
+  } else if (kind === 'gate') {
+    startLevel(1, false); G.state = 'play';
+    const g = level.gates[3];
+    plane.z = g.z - 300; plane.x = g.x - 9; plane.y = g.y + 5; plane.roll = -0.18; plane.pitch = 0.04;
+    plane.speed = 172; plane.throttle = 0.9; plane.fuel = 61; plane.hull = 84; plane.boost = 42; plane.packages = 4;
+    plane.boosting = true;
+    for (let i = 0; i < 3; i++) level.gates[i].state = i === 1 ? 'perfect' : 'hit';
+    level.nextGate = 3; G.score = 6120; G.combo = 6; G.comboTimer = 12; G.gatesHit = 3; G.perfects = 1;
+    G.timer = 58; G.best = 18450; G.windNow = -19;
+    popups.push({ text: 'PERFECT ×6 +1920', x: g.x, y: g.y + g.r + 8, z: g.z, t: 0.55, color: '#8ff7ff' });
+  } else if (kind === 'end') {
+    startLevel(2, true); G.state = 'end';
+    plane.z = level.finishZ - 900; plane.x = fjordCenter(plane.z); plane.y = 122; plane.roll = 0.16; plane.pitch = 0.06;
+    G.stars = [3, 3, 2]; G.campaignStars = 8; G.score = 21340; G.best = 21340;
+  } else {
+    startLevel(0, false); G.state = 'title';
+  }
+  // pre-fill snow deterministically
+  const rng = mulberry32(SEED * 31 + 7);
+  snowflakes = [];
+  const want = Math.round((level ? level.def.snow : 0.35) * 260);
+  for (let i = 0; i < want; i++) snowflakes.push({ x: rng() * W, y: rng() * H, s: 0.6 + rng() * 2.2, v: 40, ph: rng() * TAU });
+}
+
+/* ---------- main loop ---------- */
+level = genLevel(0);
+plane.x = fjordCenter(0);
+if (SHOT) stageShot(SHOT);
+let lastTs = performance.now();
+function frame(ts) {
+  const dt = SHOT ? 0 : Math.min(0.05, (ts - lastTs) / 1000);
+  lastTs = ts;
+  if (!SHOT) update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
